@@ -94,7 +94,7 @@ const ui = {
   chainSilentWarn: (sec) =>
     `🕒 <b>No new blocks on chain</b>\n` +
     `• ~<b>${Math.floor(sec/60) || 1} min</b> without proposed/finalized\n` +
-    `• Your node is logging, but chain looks quiet`,
+    `• Your node is logging, but chain looks quiet or your monad-execution is behind`,
 
   chainSilentResolved: () =>
     `🟩 <b>Chain activity resumed</b>\n` +
