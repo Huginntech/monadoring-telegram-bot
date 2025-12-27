@@ -24,6 +24,14 @@ const JOURNAL_UNIT = (process.env.JOURNAL_UNIT || "monad-ledger-tail").trim();
 const TIMEOUT_THRESHOLD = Number(process.env.TIMEOUT_THRESHOLD || 5);
 const CHAIN_SILENCE_SEC = Number(process.env.CHAIN_SILENCE_SEC || 0);
 
+// Advanced settings
+const DEBUG = process.env.DEBUG === "true";
+const DEDUPE_CACHE_LIMIT = Number(process.env.DEDUPE_CACHE_LIMIT || 4000);
+const WATCHDOG_INTERVAL_MS = Number(process.env.WATCHDOG_INTERVAL_MS || 30000);
+const RETRY_MAX_ATTEMPTS = Number(process.env.RETRY_MAX_ATTEMPTS || 3);
+const RETRY_BASE_DELAY_MS = Number(process.env.RETRY_BASE_DELAY_MS || 1000);
+const LOG_LEVEL = (process.env.LOG_LEVEL || "info").toLowerCase();
+
 // Discord (optional)
 const DISCORD_TOKEN = process.env.DISCORD_TOKEN;
 const RAW_CHANNEL_IDS = (process.env.DISCORD_CHANNEL_ID || process.env.DISCORD_CHANNEL_IDS || "").trim();
@@ -31,39 +39,96 @@ const CHANNEL_IDS = RAW_CHANNEL_IDS ? RAW_CHANNEL_IDS.split(",").map(s => s.trim
 const DISCORD_WEBHOOK_ID_FILTER = (process.env.DISCORD_WEBHOOK_ID_FILTER || "").trim() || null;
 
 // ---------- Helpers ----------
+const logLevels = { error: 0, warn: 1, info: 2, debug: 3 };
+function log(level, ...args) {
+  const currentLevel = logLevels[LOG_LEVEL] ?? 2;
+  const msgLevel = logLevels[level] ?? 2;
+  if (msgLevel <= currentLevel) {
+    const prefix = { error: "❌", warn: "⚠️", info: "ℹ️", debug: "🔍" }[level] || "";
+    console.log(prefix, ...args);
+  }
+}
+
 function normalizeAddr(a) {
   if (!a) return "";
   let x = a.trim().toLowerCase();
   if (x.startsWith("0x")) x = x.slice(2);
   return x;
 }
-function escapeHtml(s = "") { return s.toString().replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); }
+
+function escapeHtml(s = "") {
+  return s.toString().replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+}
+
+async function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function retryWithBackoff(fn, context = "") {
+  for (let attempt = 1; attempt <= RETRY_MAX_ATTEMPTS; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const isLastAttempt = attempt === RETRY_MAX_ATTEMPTS;
+      if (isLastAttempt) {
+        log("error", `${context} failed after ${attempt} attempts:`, err.message);
+        throw err;
+      }
+      const delay = RETRY_BASE_DELAY_MS * Math.pow(2, attempt - 1);
+      log("warn", `${context} attempt ${attempt} failed, retrying in ${delay}ms...`);
+      await sleep(delay);
+    }
+  }
+}
+
 async function tgSend(text) {
   if (!TELEGRAM_BOT_TOKEN || !TELEGRAM_CHAT_ID) return false;
   try {
-    const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text, parse_mode: "HTML", disable_web_page_preview: false }),
-    });
-    return res.ok;
-  } catch { return false; }
+    return await retryWithBackoff(async () => {
+      const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text, parse_mode: "HTML", disable_web_page_preview: false }),
+      });
+      if (!res.ok) {
+        throw new Error(`Telegram API returned ${res.status}`);
+      }
+      return true;
+    }, "Telegram send");
+  } catch (err) {
+    log("error", "Telegram send failed:", err.message);
+    return false;
+  }
 }
 
 // PagerDuty (optional)
 async function pdEnqueue(body) {
   if (!PD_ENABLED) return false;
   try {
-    const res = await fetch(PD_EVENTS_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    return res.ok;
-  } catch { return false; }
+    return await retryWithBackoff(async () => {
+      const res = await fetch(PD_EVENTS_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body)
+      });
+      if (!res.ok) {
+        throw new Error(`PagerDuty API returned ${res.status}`);
+      }
+      return true;
+    }, "PagerDuty send");
+  } catch (err) {
+    log("error", "PagerDuty send failed:", err.message);
+    return false;
+  }
 }
+
 async function pdTrigger(dedupKey, summary, severity = "critical", custom = {}) {
   return pdEnqueue({
     routing_key: PD_ROUTING_KEY, event_action: "trigger", dedup_key: dedupKey,
     payload: { summary, source: PD_SOURCE, severity, component: "validator", group: "monad", class: "monitor", custom_details: custom }
   });
 }
+
 async function pdResolve(dedupKey, summary = "Recovered") {
   return pdEnqueue({
     routing_key: PD_ROUTING_KEY, event_action: "resolve", dedup_key: dedupKey,
@@ -115,7 +180,7 @@ const MY_KEY_NORM = normalizeAddr(MY_VALIDATOR_KEY);
 class TimeoutMonitor {
   constructor() {
     this.lastLogTimestamp = Date.now();
-    this.debugMode = true;
+    this.debugMode = DEBUG;
     this.chunkBuffer = "";
 
     this.timeoutCount = 0;
@@ -124,6 +189,7 @@ class TimeoutMonitor {
 
     this.dedupeTTLms = Number(process.env.DEDUPE_TTL_MS || 120000);
     this.seen = new Map();
+    this.dedupeCacheLimit = DEDUPE_CACHE_LIMIT;
 
     this.timeoutIncidentOpen = false;
     this.timeoutDedupKey = `timeout-streak-${MY_KEY_NORM || "unknown"}`;
@@ -141,7 +207,8 @@ class TimeoutMonitor {
     const exp = this.seen.get(key);
     if (exp && exp > now) return false;
     this.seen.set(key, now + this.dedupeTTLms);
-    if (this.seen.size > 4000) {
+    if (this.seen.size > this.dedupeCacheLimit) {
+      log("debug", `Dedupe cache cleanup triggered (size: ${this.seen.size})`);
       for (const [k, v] of this.seen) { if (v < now) this.seen.delete(k); }
     }
     return true;
@@ -176,11 +243,14 @@ class TimeoutMonitor {
       const authorNorm = normalizeAddr(String(author));
 
       if (this.debugMode && authorNorm === MY_KEY_NORM) {
-        console.log("🔍 DEBUG (mine):", { msg: kind, round: r, author, authorAddr, ts });
+        log("debug", "My validator event:", { msg: kind, round: r, author, authorAddr, ts });
       }
 
       return { type: kind, round: r, author: String(author), authorAddr: String(authorAddr), authorNorm, timestamp: ts };
-    } catch { return null; }
+    } catch (err) {
+      log("debug", "Failed to parse log line:", err.message);
+      return null;
+    }
   }
 
   async handleParsed(log) {
@@ -232,6 +302,7 @@ class TimeoutMonitor {
   }
 
   startSilenceWatchdog() {
+    log("info", `Starting silence watchdog (interval: ${WATCHDOG_INTERVAL_MS}ms)`);
     setInterval(async () => {
       const now = Date.now();
 
@@ -243,6 +314,7 @@ class TimeoutMonitor {
         const deltaSecChain = Math.floor((now - this.lastChainActivity) / 1000);
         if (deltaSecChain >= CHAIN_SILENCE_SEC && !this.chainSilenceAlerted) {
           this.chainSilenceAlerted = true;
+          log("warn", `Chain silence detected: ${deltaSecChain}s without activity`);
           await this.sendAlert(ui.chainSilentWarn(deltaSecChain));
           if (PD_ENABLED && !this.chainSilenceIncidentOpen) {
             await pdTrigger(
@@ -255,14 +327,15 @@ class TimeoutMonitor {
           }
         }
       }
-    }, 30_000).unref?.();
+    }, WATCHDOG_INTERVAL_MS).unref?.();
   }
 
   async start() {
-    console.log("🚀 Timeout Monitor starting…");
-    console.log(`🔑 Validator: ${MY_VALIDATOR_KEY ? MY_VALIDATOR_KEY.substring(0,20)+"…" : "(not set)"}`);
-    console.log(`☎️ PD: ${PD_ENABLED ? "ENABLED" : "DISABLED"} | Timeout threshold: ${TIMEOUT_THRESHOLD}`);
-    console.log(`🔭 unit: ${JOURNAL_UNIT} | chain silence: ${CHAIN_SILENCE_SEC || 0}s`);
+    log("info", "🚀 Timeout Monitor starting…");
+    log("info", `🔑 Validator: ${MY_VALIDATOR_KEY ? MY_VALIDATOR_KEY.substring(0,20)+"…" : "(not set)"}`);
+    log("info", `☎️ PD: ${PD_ENABLED ? "ENABLED" : "DISABLED"} | Timeout threshold: ${TIMEOUT_THRESHOLD}`);
+    log("info", `🔭 unit: ${JOURNAL_UNIT} | chain silence: ${CHAIN_SILENCE_SEC || 0}s`);
+    log("info", `⚙️ Debug: ${DEBUG} | Log level: ${LOG_LEVEL} | Retry attempts: ${RETRY_MAX_ATTEMPTS}`);
 
     await this.sendAlert(ui.started(TIMEOUT_THRESHOLD, CHAIN_SILENCE_SEC));
 
@@ -288,14 +361,14 @@ class TimeoutMonitor {
       for (const line of lines) {
         if (!line.trim()) continue;
         const parsed = this.parseLogLine(line);
-        if (parsed) this.handleParsed(parsed).catch(err => console.error("handleParsed:", err?.message));
+        if (parsed) this.handleParsed(parsed).catch(err => log("error", "handleParsed error:", err?.message));
       }
     };
 
     jc.stdout.on("data", onData);
-    jc.stderr.on("data", d => console.error("journalctl error:", d.toString()));
+    jc.stderr.on("data", d => log("error", "journalctl stderr:", d.toString()));
     jc.on("close", async code => {
-      console.log(`journalctl exited with ${code}`);
+      log("error", `journalctl exited with code ${code}`);
       this.ledgerCrashed = true;
       await this.sendAlert(ui.crash(code));
     });
@@ -318,7 +391,7 @@ class DiscordBridge {
   }
   async start() {
     if (!this.enabled) return;
-    this.client.on("ready", () => console.log(`✅ Discord bridge as ${this.client.user.tag}. Channels: ${CHANNEL_IDS.join(",")}`));
+    this.client.on("ready", () => log("info", `✅ Discord bridge as ${this.client.user.tag}. Channels: ${CHANNEL_IDS.join(",")}`));
     this.client.on("messageCreate", async (msg) => {
       try {
         if (!CHANNEL_IDS.includes(msg.channelId)) return;
@@ -329,6 +402,7 @@ class DiscordBridge {
         const jump = `https://discord.com/channels/${msg.guildId}/${msg.channelId}/${msg.id}`;
         const content = msg.content ? escapeHtml(msg.content) : "";
 
+        log("debug", `Discord message from ${guild} #${chan}`);
         await tgSend(`📣 <b>${escapeHtml(guild)} #${escapeHtml(chan)}</b>\n${content}\n\n🔗 <a href="${jump}">View on Discord</a>`);
 
         if (process.env.PD_ON_DISCORD === "true" && PD_ENABLED) {
@@ -343,7 +417,9 @@ class DiscordBridge {
             }
           );
         }
-      } catch (e) { console.error("discord forward:", e); }
+      } catch (e) {
+        log("error", "Discord forward error:", e.message);
+      }
     });
     await this.client.login(DISCORD_TOKEN);
   }
@@ -351,7 +427,10 @@ class DiscordBridge {
 
 // ---------- Boot ----------
 const monitor = new TimeoutMonitor();
-monitor.start().catch(console.error);
+monitor.start().catch(err => {
+  log("error", "Monitor startup failed:", err.message);
+  process.exit(1);
+});
 
 const bridge = new DiscordBridge();
-bridge.start?.().catch?.(console.error);
+bridge.start?.().catch?.(err => log("error", "Discord bridge startup failed:", err.message));
