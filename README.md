@@ -1,4 +1,4 @@
-# ⨀ Monadoring Telegram / Dashboard Bot v2
+# ⨀ Monadoring Telegram Bot
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat&logo=opensourceinitiative)
 ![Node](https://img.shields.io/badge/node-%3E%3D%2020.x-blue?style=flat&logo=node.js)
 ![Telegram](https://img.shields.io/badge/alerts-Telegram-blue?style=flat&logo=telegram)
